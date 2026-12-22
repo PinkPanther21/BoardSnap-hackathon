@@ -33,6 +33,8 @@ import json
 import logging
 import math
 import os
+import re
+import textwrap
 import time
 import importlib.util
 from pathlib import Path
@@ -170,44 +172,110 @@ def _four_point_transform(image: np.ndarray, pts: np.ndarray) -> np.ndarray:
     return cv2.warpPerspective(image, M, (maxWidth, maxHeight))
 
 
+def _is_valid_board_quad(pts: np.ndarray, img_w: int, img_h: int) -> bool:
+    """Reject tiny, collapsed, or severely skewed quadrilaterals before warping."""
+    rect = _order_points(pts)
+    (tl, tr, br, bl) = rect
+
+    # Ensure 4 distinct vertices (ties in sum/diff collapse a quad into a sliver).
+    if len({(round(float(x), 1), round(float(y), 1)) for x, y in rect}) < 4:
+        return False
+
+    top_w = float(np.linalg.norm(tr - tl))
+    bottom_w = float(np.linalg.norm(br - bl))
+    left_h = float(np.linalg.norm(bl - tl))
+    right_h = float(np.linalg.norm(br - tr))
+
+    min_w = 0.35 * img_w
+    min_h = 0.35 * img_h
+    if min(top_w, bottom_w) < min_w or min(left_h, right_h) < min_h:
+        return False
+
+    # Require reasonable interior angles (45°–135°) at all four corners.
+    edges = [
+        (tr - tl, bl - tl),
+        (tl - tr, br - tr),
+        (tr - br, bl - br),
+        (tl - bl, br - bl),
+    ]
+    for v1, v2 in edges:
+        denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+        if denom == 0:
+            return False
+        cos_angle = float(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0))
+        angle = math.degrees(math.acos(cos_angle))
+        if angle < 45.0 or angle > 135.0:
+            return False
+
+    return True
+
+
 def _find_board_corners(img: np.ndarray) -> Optional[np.ndarray]:
     """
-    Try to find a quadrilateral board contour.
-    Returns 4 corner points or None if not found.
+    Try to find a large, convex quadrilateral board contour.
+    Returns 4 corner points or None if no valid board perimeter is found.
     """
+    img_h, img_w = img.shape[:2]
+    img_area = float(img_h * img_w)
+    if img_area <= 0:
+        return None
+
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edged = cv2.Canny(blurred, 75, 200)
     contours, _ = cv2.findContours(edged.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
     for c in contours:
+        if cv2.contourArea(c) < 0.25 * img_area:
+            continue
         peri = cv2.arcLength(c, True)
         approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-        if len(approx) == 4:
-            return approx.reshape(4, 2).astype("float32")
+        if len(approx) != 4 or not cv2.isContourConvex(approx):
+            continue
+        pts = approx.reshape(4, 2).astype("float32")
+        if _is_valid_board_quad(pts, img_w, img_h):
+            return pts
     return None
 
 
 def _suppress_glare(img: np.ndarray) -> np.ndarray:
     """
-    Suppress specular highlights (glare) using inpainting on bright regions.
+    Suppress large blown-out specular glare spots without erasing nearby ink.
+    Only inpaints contiguous hotspots >= 0.5% of the image area at brightness > 250,
+    and masks out dark pixels so handwriting strokes are preserved.
     """
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    # Mask pixels brighter than 240 (likely glare)
-    _, glare_mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY)
-    # Dilate slightly to cover glare halos
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    glare_mask = cv2.dilate(glare_mask, kernel, iterations=2)
-    # Inpaint the masked region
-    inpainted = cv2.inpaint(img, glare_mask, inpaintRadius=7, flags=cv2.INPAINT_TELEA)
-    return inpainted
+    img_area = gray.size
+    if img_area == 0:
+        return img
+
+    _, raw_mask = cv2.threshold(gray, 250, 255, cv2.THRESH_BINARY)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(raw_mask)
+    min_glare_area = max(100, int(0.005 * img_area))
+
+    glare_mask = np.zeros_like(raw_mask)
+    for label_idx in range(1, num_labels):
+        if stats[label_idx, cv2.CC_STAT_AREA] >= min_glare_area:
+            glare_mask[labels == label_idx] = 255
+
+    if not np.any(glare_mask):
+        return img
+
+    # Expand slightly to cover glare halos, but never overwrite dark handwriting ink.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    glare_mask = cv2.dilate(glare_mask, kernel, iterations=1)
+    glare_mask[gray < 180] = 0
+    if not np.any(glare_mask):
+        return img
+
+    return cv2.inpaint(img, glare_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
 
 
 def _enhance_contrast(img: np.ndarray) -> np.ndarray:
-    """CLAHE-based local contrast enhancement for whiteboard text."""
+    """Gentle CLAHE local contrast enhancement preserving crisp whiteboard ink."""
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
     l = clahe.apply(l)
     enhanced = cv2.merge([l, a, b])
     return cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
@@ -362,6 +430,8 @@ def _roboflow_detect(image_b64: str, model_id: str, api_key: str) -> List[Region
 
     for i, pred in enumerate(predictions):
         confidence = float(pred.get("confidence", 0))
+        if confidence < 0.15:
+            continue
         class_name = pred.get("class", "text").lower()
 
         cx = float(pred["x"])
@@ -672,6 +742,43 @@ def _distance(a: Tuple[float, float], b: Tuple[float, float]) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2)
 
 
+def _split_transcript_items(transcript: str) -> List[str]:
+    """Split a transcript into readable steps while preserving explicit line breaks."""
+    items: List[str] = []
+    for raw_line in transcript.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) > 100:
+            parts = [part.strip() for part in re.split(r"(?=\s+\d+[).]\s+)", line) if part.strip()]
+            items.extend(parts)
+        else:
+            items.append(line)
+    return items
+
+
+def _format_mermaid_label(text: str, wrap_width: int = 42) -> str:
+    """Escape quotes and wrap long text lines so Mermaid nodes stay readable."""
+    normalized = text.replace('"', "'").replace("\r\n", "\n").replace("\r", "\n")
+    wrapped_lines: List[str] = []
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= wrap_width:
+            wrapped_lines.append(line)
+        else:
+            wrapped_lines.extend(
+                textwrap.wrap(
+                    line,
+                    width=wrap_width,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    return "<br/>".join(wrapped_lines)
+
+
 def _build_graph(regions: List[Dict[str, Any]]) -> Tuple[list, list, str]:
     """
     Build a flowchart from Qwen's reading-order transcript when available;
@@ -684,7 +791,7 @@ def _build_graph(regions: List[Dict[str, Any]]) -> Tuple[list, list, str]:
     ]
     transcript = next((text for text in transcriptions if isinstance(text, str) and text.strip()), "")
     if transcript:
-        lines = [line.strip() for line in transcript.splitlines() if line.strip()]
+        lines = _split_transcript_items(transcript)
         nodes = [
             {"id": f"N{i}", "label": line, "shape": "box"}
             for i, line in enumerate(lines)
@@ -696,7 +803,7 @@ def _build_graph(regions: List[Dict[str, Any]]) -> Tuple[list, list, str]:
 
         mermaid_lines = ["graph TD"]
         for node in nodes:
-            label = node["label"].replace('"', "'").replace("\r", " ").replace("\n", " ")
+            label = _format_mermaid_label(node["label"])
             mermaid_lines.append(f'    {node["id"]}["{label}"]')
         for edge in edges:
             mermaid_lines.append(f'    {edge["from"]} --> {edge["to"]}')
@@ -739,8 +846,7 @@ def _build_graph(regions: List[Dict[str, Any]]) -> Tuple[list, list, str]:
     # Build Mermaid
     mermaid_lines = ["graph LR"]
     for n in nodes:
-        label = n["label"].replace('"', "'").replace("\r\n", "\n").replace("\r", "\n")
-        label = label.replace("\n", "<br/>")
+        label = _format_mermaid_label(n["label"])
         shape = n["shape"]
         if shape == "diamond":
             mermaid_lines.append(f'    {n["id"]}{{"{label}"}}')

@@ -66,41 +66,38 @@ boardsnap/
 
 ## 🚀 Quick Start & How to Run
 
-### 1. Run the Frontend (React + Vite)
-```bash
-cd frontend
-npm install
-npm run dev
-```
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+To run the complete application, open **four PowerShell terminals** from the
+repository root. Start the Vision and Language services first, then the backend
+and frontend. Keep all four terminals open while using the app. The install and
+virtual-environment commands are needed only the first time.
 
-*Note: The frontend includes full client-side pipeline simulation and pre-packaged benchmark boards, allowing judges to test camera capture, diagram rebuilding, and quiz generation instantly even without spinning up local Python microservices!*
+### 1. Vision & ML service (Terminal 1)
 
-### 2. Run the Express Backend
-```bash
-cd backend
-npm install
-# Copy .env.example to .env and configure service URLs / MongoDB if needed
-npm run dev
-```
-Runs the orchestration API on [http://localhost:5000](http://localhost:5000). Without
-`MONGODB_URI`, boards are kept in memory for local development and are lost when
-the server restarts. Set `MONGODB_URI` to enable MongoDB persistence. Uploaded
-images are stored in `backend/uploads` by default; production deployments need
-a persistent disk or a configured `UPLOAD_DIR`.
-
-### 3. Run the Vision & ML Service
 ```powershell
 cd vision
-py -3.12 -m venv .venv
+if (-not (Test-Path .venv)) { py -3.12 -m venv .venv }
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements.txt
-if (-not (Test-Path .env)) { New-Item -ItemType File -Path .env }
-# Edit .env locally; never copy a private key into .env.example
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+In `vision/.env`, set your `ROBOFLOW_API_KEY` and the complete region-detection
+workflow URL in `ROBOFLOW_WORKFLOW_URL`. Save and close Notepad, then run:
+
+```powershell
 python -m uvicorn main:app --port 8000 --reload
 ```
+
+For later launches, use `cd vision`, activate `.venv` with
+`.\.venv\Scripts\Activate.ps1`, and run the Uvicorn command above.
+
+If PowerShell blocks virtual-environment activation, run
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal,
+then activate the environment again. Never commit `.env` files or share API
+keys.
 
 The Python virtual environment keeps ML packages isolated from other project
 work. TrOCR downloads its pretrained weights from Hugging Face on first
@@ -134,6 +131,60 @@ notes, and quiz generation. A quality-gate rejection completes with
 failures are reported with `status: "failed"` and an error; they are not
 replaced by fabricated sample-board results.
 
+### 2. Language service (Terminal 2)
+
+```powershell
+cd llm
+if (-not (Test-Path .venv)) { py -3.12 -m venv .venv }
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+The example configuration selects Groq. Set a valid `GROQ_API_KEY` (or
+configure a different supported provider), save and close Notepad, then start
+the service:
+
+```powershell
+python -m uvicorn main:app --port 8001 --reload
+```
+
+For later launches, use `cd llm`, activate `.venv` with
+`.\.venv\Scripts\Activate.ps1`, and run the Uvicorn command above.
+
+### 3. Express backend (Terminal 3)
+
+```powershell
+cd backend
+# First time only:
+npm install
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+npm run dev
+```
+
+The backend uses `http://localhost:8000` for Vision and
+`http://localhost:8001` for the Language service by default. It runs the
+orchestration API on [http://localhost:5000](http://localhost:5000). Without
+`MONGODB_URI`, boards are kept in memory for local development and are lost
+when the server restarts. Set `MONGODB_URI` to enable MongoDB persistence.
+Uploaded images are stored in `backend/uploads` by default; production
+deployments need a persistent disk or a configured `UPLOAD_DIR`.
+
+### 4. Frontend (Terminal 4)
+
+```powershell
+cd frontend
+# First time only:
+npm install
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) in your browser. The
+frontend includes client-side pipeline simulation and sample boards, so it can
+also be tried without the backend or Python services.
+
 The public API also includes `POST /api/boards/:id/quiz`, `POST /api/chat`,
 `GET /api/boards/:id/export?format=md`, and `GET /api/health`. Run backend
 contract tests with `cd backend && npm test`.
@@ -147,13 +198,7 @@ run `python benchmark_ocr.py --manifest path\to\test-manifest.json`. These
 Roboflow datasets contain region annotations, not OCR transcripts; they are
 not evidence of measured handwriting accuracy.
 
-### 4. Run the Language Service
-```bash
-cd llm
-pip install -r requirements.txt
-# Copy .env.example to .env and set the API key for your selected provider
-uvicorn main:app --port 8001 --reload
-```
+### Language provider configuration
 
 The language service supports Gemini, xAI Grok, and GroqCloud. For GroqCloud's
 free plan (subject to rate limits), set `LLM_PROVIDER=groq` and `GROQ_API_KEY`;

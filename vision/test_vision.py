@@ -226,6 +226,61 @@ class VisionTests(unittest.TestCase):
         self.assertGreaterEqual(quality, 0)
         self.assertLessEqual(quality, 1)
 
+    def test_is_valid_board_quad_rejects_degenerate_sliver(self):
+        sliver = np.array(
+            [[12.0, 338.0], [31.0, 357.0], [38.0, 340.0], [128.0, 350.0]],
+            dtype="float32",
+        )
+        self.assertFalse(main._is_valid_board_quad(sliver, 387, 516))
+
+        valid = np.array(
+            [[15.0, 50.0], [375.0, 45.0], [378.0, 430.0], [12.0, 435.0]],
+            dtype="float32",
+        )
+        self.assertTrue(main._is_valid_board_quad(valid, 387, 516))
+
+    def test_suppress_glare_preserves_ink_next_to_bright_spots(self):
+        image = np.full((300, 300, 3), 245, dtype=np.uint8)
+        # Small bright patch right beside a dark ink stroke (must not smudge ink).
+        image[100:115, 100:115] = 255
+        image[116:124, 100:150] = 20
+        result = main._suppress_glare(image)
+        self.assertLess(int(result[120, 120].mean()), 40)
+        np.testing.assert_array_equal(result, image)
+
+    def test_clean_pipeline_skips_warp_for_tiny_contour(self):
+        image = np.full((516, 387, 3), 235, dtype=np.uint8)
+        # Small dark rectangle (like a marker tray) that must NOT trigger a full-image warp.
+        main.cv2.rectangle(image, (12, 338), (128, 357), (20, 20, 20), -1)
+        success, encoded = main.cv2.imencode(".png", image)
+        self.assertTrue(success)
+
+        cleaned, metrics, _ = main.clean_whiteboard(encoded.tobytes())
+        self.assertEqual(cleaned.shape[:2], (516, 387))
+        self.assertEqual(metrics["perspectiveCorrection"], "Not needed (board fills frame)")
+
+    def test_roboflow_detect_filters_near_zero_confidence_noise(self):
+        workflow_response = {
+            "outputs": [{
+                "predictions": {
+                    "image": {"width": 387, "height": 516},
+                    "predictions": [
+                        {"x": 193, "y": 236, "width": 380, "height": 410, "class": "whiteboard", "confidence": 0.91},
+                        {"x": 375, "y": 431, "width": 22, "height": 23, "class": "box", "confidence": 0.009},
+                    ],
+                },
+            }],
+        }
+        response = Mock()
+        response.json.return_value = workflow_response
+        with (
+            patch.object(main, "ROBOFLOW_WORKFLOW_URL", "https://example.invalid/workflow"),
+            patch("requests.post", return_value=response),
+        ):
+            regions = main._roboflow_detect(self.image_base64(), "test-workflow", "test-secret")
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].label, "Whiteboard")
+
     def test_graph_builder_produces_nodes_edge_and_mermaid(self):
         regions = [
             {"id": "box1", "type": "box", "box": [5, 20, 20, 20], "label": "Start"},
@@ -286,6 +341,23 @@ class VisionTests(unittest.TestCase):
         self.assertEqual([node["label"] for node in nodes], ["Only step"])
         self.assertEqual(edges, [])
         self.assertIn('N0["Only step"]', mermaid)
+
+    def test_graph_builder_splits_and_wraps_long_single_line_transcript(self):
+        long_transcript = (
+            "Essay: 5 total paragraphs TKAM Intro "
+            "1) Background: racism in TKAM and the broader setting of the novel "
+            "2) Thesis: three other types of discrimination shown across the chapters"
+        )
+        nodes, edges, mermaid = main._build_graph([{
+            "id": "qwen-vl-transcription",
+            "type": "transcription",
+            "box": [0, 0, 100, 100],
+            "text": long_transcript,
+        }])
+
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual(len(edges), 2)
+        self.assertIn("<br/>", mermaid)
 
 
 if __name__ == "__main__":
