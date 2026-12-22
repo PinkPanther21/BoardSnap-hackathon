@@ -27,6 +27,23 @@ BoardSnap turns raw whiteboard photos into:
 4. **Strictly grounded study notes** (Key Points, Definitions, Action Items) with zero hallucinations.
 5. **Interactive active recall quizzes, flashcards**, and a conversational RAG store.
 
+## 🖼️ App Walkthrough
+
+### 1. Add a board image
+![BoardSnap screen for adding a whiteboard image](docs/images/board-upload.jpg)
+
+### 2. Whiteboard cleanup and AI regions (OpenCV, Roboflow, and TrOCR)
+![Whiteboard cleanup and detected AI regions](docs/images/whiteboard-cleanup-ai-regions.jpg)
+
+### 3. Rebuilt flowchart diagram
+![Reconstructed flowchart diagram](docs/images/flowchart-diagram.jpg)
+
+### 4. Structured study notes
+![Structured study notes generated from a whiteboard](docs/images/structured-study-notes.jpg)
+
+### 5. Ask your whiteboard (RAG chat)
+![Question and answer in the whiteboard RAG chat](docs/images/whiteboard-rag-chat.jpg)
+
 ---
 
 ## 🏗️ Repository Architecture
